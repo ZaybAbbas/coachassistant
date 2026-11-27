@@ -9,6 +9,7 @@ import {
 
 // Secure API Key connection to Vercel
 const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+const groqApiKey = import.meta.env.VITE_GROQ_API_KEY;
 
 // Exponential backoff fetch for Gemini API
 const fetchWithRetry = async (url, options, retries = 5) => {
@@ -234,9 +235,8 @@ export default function App() {
     const files = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith('audio/'));
     if (!files.length) return;
     try {
-      const base64Promises = files.map(file => readAudioFileAsBase64(file));
-      const base64Results = await Promise.all(base64Promises);
-      setStagedAudioFiles(prev => [...prev, ...base64Results]);
+      const staged = files.map(file => ({ name: file.name, rawFile: file }));
+      setStagedAudioFiles(prev => [...prev, ...staged]);
     } catch (err) {
       setTranscriptionError("Failed to load dropped audio files.");
     }
@@ -383,9 +383,8 @@ export default function App() {
     const files = Array.from(e.target.files);
     if (!files.length) return;
     try {
-      const base64Promises = files.map(file => readAudioFileAsBase64(file));
-      const base64Results = await Promise.all(base64Promises);
-      setStagedAudioFiles(prev => [...prev, ...base64Results]);
+      const staged = files.map(file => ({ name: file.name, rawFile: file }));
+      setStagedAudioFiles(prev => [...prev, ...staged]);
     } catch (err) {
       setTranscriptionError("Failed to load audio files.");
     }
@@ -400,51 +399,46 @@ export default function App() {
     setIsTranscribing(true);
     setTranscriptionError('');
 
-    const systemPrompt = `You are a professional, highly accurate transcriptionist. Your ONLY job is to transcribe the provided audio verbatim. 
-    - DO NOT summarize.
-    - DO NOT add commentary or conversational responses.
-    - Transcribe every word exactly as spoken, aiming for 95-100% accuracy.
-    - Use proper punctuation and paragraph breaks to make it readable.
-    - If multiple audio files are provided, separate them clearly with headers like "### Audio File 1", "### Audio File 2", etc.`;
-
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-      
-      const parts = [{ text: "Please transcribe the following audio files verbatim:" }];
-      stagedAudioFiles.forEach((audio, index) => {
-        parts.push({ text: `Audio File ${index + 1} (${audio.name}):` });
-        parts.push({ inlineData: { mimeType: audio.mimeType, data: audio.data } });
-      });
+      // Step 1: Transcribe each file with Groq Whisper (free)
+      const transcriptParts = await Promise.all(
+        stagedAudioFiles.map(async (audio, index) => {
+          const formData = new FormData();
+          formData.append('file', audio.rawFile, audio.name);
+          formData.append('model', 'whisper-large-v3');
+          formData.append('response_format', 'text');
 
-      const payload = {
-        contents: [{ parts: parts }],
-        systemInstruction: { parts: [{ text: systemPrompt }] }
-      };
+          const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${groqApiKey}` },
+            body: formData
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err?.error?.message || `Transcription failed for file ${index + 1}`);
+          }
+          const text = await res.text();
+          return stagedAudioFiles.length > 1 ? `### Voice Note ${index + 1} (${audio.name})\n${text}` : text;
+        })
+      );
 
-      const data = await fetchWithRetry(url, {
+      const transcriptText = transcriptParts.join('\n\n');
+
+      // Step 2: TL;DR + coaching insights in parallel via Groq LLM (free)
+      const groqChat = (prompt) => fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+        headers: { 'Authorization': `Bearer ${groqApiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.4
+        })
+      }).then(r => r.json()).then(d => d.choices?.[0]?.message?.content || null);
 
-      const transcriptText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!transcriptText) throw new Error("Failed to generate transcription.");
-
-      // Run TL;DR summary and coaching insights in parallel
-      const summaryPayload = {
-        contents: [{ parts: [{ text: `Here is a voice note transcript:\n\n${transcriptText}\n\nWrite a TL;DR summary. Cover every main point the person raised — don't skip anything important, even if there are many points. Format as a concise bullet list. No waffle, no filler.` }] }]
-      };
-      const insightsPayload = {
-        contents: [{ parts: [{ text: `You are an expert fitness and nutrition coach reading a transcript of a client's voice note.\n\nTranscript:\n${transcriptText}\n\nAnalyse this from a coaching perspective and return two sections:\n\n**What's going well:**\n- List every positive sign — good habits, compliance, wins, mindset shifts, anything the client is doing right. Be specific to what they actually said.\n\n**Needs your attention:**\n- List every area of struggle, concern, inconsistency, or where they need coaching support. Be specific and practical — what does the coach need to follow up on?\n\nOnly include points that are clearly supported by what the client actually said. No waffle.` }] }]
-      };
-
-      const [summaryData, insightsData] = await Promise.all([
-        fetchWithRetry(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(summaryPayload) }),
-        fetchWithRetry(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(insightsPayload) })
+      const [summaryText, insightsText] = await Promise.all([
+        groqChat(`Here is a voice note transcript:\n\n${transcriptText}\n\nWrite a TL;DR summary. Cover every main point the person raised — don't skip anything important, even if there are many points. Format as a concise bullet list. No waffle, no filler.`),
+        groqChat(`You are an expert fitness and nutrition coach reading a transcript of a client's voice note.\n\nTranscript:\n${transcriptText}\n\nAnalyse this from a coaching perspective and return two sections:\n\n**What's going well:**\n- List every positive sign — good habits, compliance, wins, mindset shifts, anything the client is doing right. Be specific to what they actually said.\n\n**Needs your attention:**\n- List every area of struggle, concern, inconsistency, or where they need coaching support. Be specific and practical — what does the coach need to follow up on?\n\nOnly include points that are clearly supported by what the client actually said. No waffle.`)
       ]);
-
-      const summaryText = summaryData.candidates?.[0]?.content?.parts?.[0]?.text || null;
-      const insightsText = insightsData.candidates?.[0]?.content?.parts?.[0]?.text || null;
 
       const newTranscription = {
         id: Date.now().toString(),
@@ -457,7 +451,7 @@ export default function App() {
       };
 
       setTranscriptions(prev => [newTranscription, ...prev]);
-      setStagedAudioFiles([]); 
+      setStagedAudioFiles([]);
     } catch (err) {
       setTranscriptionError("Transcription failed: " + (err.message || ''));
     } finally {
