@@ -85,6 +85,56 @@ const loadImage = (src) => new Promise((resolve, reject) => {
   img.src = src;
 });
 
+// Groq's free plan limits tokens per minute, so long transcripts are summarised in pieces
+const splitTranscript = (text, maxChars = 10000) => {
+  const chunks = [''];
+  for (const word of text.split(/(?<=\s)/)) {
+    if (chunks[chunks.length - 1].length + word.length > maxChars) chunks.push('');
+    chunks[chunks.length - 1] += word;
+  }
+  return chunks;
+};
+
+const summarisePart = async (part, attempt = 0) => {
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${groqApiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'openai/gpt-oss-120b',
+      reasoning_effort: 'low',
+      max_completion_tokens: 3000,
+      temperature: 0.3,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: `You are an expert fitness and nutrition coach reading a client's voice note transcript. Reply in British English with JSON only, in this shape: {"summary": [], "well": [], "focus": []}. Each item is one short plain-text sentence.
+- "summary": every main point and every question the client raised. Don't skip anything important, even if there are many points.
+- "well": good habits, compliance, wins and positive mindset shifts.
+- "focus": struggles, concerns, inconsistencies and anything the coach needs to follow up on.
+Only include what the client actually said. Use an empty list if there is nothing.` },
+        { role: 'user', content: part }
+      ]
+    })
+  });
+  if (res.status === 429 && attempt < 5) {
+    const wait = Number(res.headers.get('retry-after')) || 30;
+    await new Promise(resolve => setTimeout(resolve, wait * 1000));
+    return summarisePart(part, attempt + 1);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || `Summary failed (error ${res.status})`);
+  return JSON.parse(data.choices[0].message.content);
+};
+
+const summariseTranscript = async (text) => {
+  const results = [];
+  for (const part of splitTranscript(text)) results.push(await summarisePart(part));
+  const bullets = (key) => results.flatMap(r => r[key] || []).map(point => `• ${point}`).join('\n') || '• Nothing mentioned';
+  return {
+    summary: bullets('summary'),
+    insights: `**What's going well:**\n${bullets('well')}\n\n**Needs your attention:**\n${bullets('focus')}`
+  };
+};
+
 // --- CANVAS COMPOSITING LOGIC ---
 const generateCompositeImage = async (beforeSrc, afterSrc) => {
   const [imgBefore, imgAfter] = await Promise.all([loadImage(beforeSrc), loadImage(afterSrc)]);
@@ -406,6 +456,8 @@ export default function App() {
           const formData = new FormData();
           formData.append('file', audio.rawFile, audio.name);
           formData.append('model', 'whisper-large-v3');
+          formData.append('language', 'en');
+          formData.append('temperature', '0');
           formData.append('response_format', 'text');
 
           const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
@@ -424,21 +476,13 @@ export default function App() {
 
       const transcriptText = transcriptParts.join('\n\n');
 
-      // Step 2: TL;DR + coaching insights in parallel via Groq LLM (free)
-      const groqChat = (prompt) => fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${groqApiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'llama-3.3-70b-versatile',
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.4
-        })
-      }).then(r => r.json()).then(d => d.choices?.[0]?.message?.content || null);
-
-      const [summaryText, insightsText] = await Promise.all([
-        groqChat(`Here is a voice note transcript:\n\n${transcriptText}\n\nWrite a TL;DR summary. Cover every main point the person raised — don't skip anything important, even if there are many points. Format as a concise bullet list. No waffle, no filler.`),
-        groqChat(`You are an expert fitness and nutrition coach reading a transcript of a client's voice note.\n\nTranscript:\n${transcriptText}\n\nAnalyse this from a coaching perspective and return two sections:\n\n**What's going well:**\n- List every positive sign — good habits, compliance, wins, mindset shifts, anything the client is doing right. Be specific to what they actually said.\n\n**Needs your attention:**\n- List every area of struggle, concern, inconsistency, or where they need coaching support. Be specific and practical — what does the coach need to follow up on?\n\nOnly include points that are clearly supported by what the client actually said. No waffle.`)
-      ]);
+      // Step 2: TL;DR + coaching insights. A failure here must not lose the transcript.
+      let summary = null, insights = null, summaryError = null;
+      try {
+        ({ summary, insights } = await summariseTranscript(transcriptText));
+      } catch (err) {
+        summaryError = err.message || 'Unknown error';
+      }
 
       const newTranscription = {
         id: Date.now().toString(),
@@ -446,8 +490,9 @@ export default function App() {
         date: new Date().toISOString(),
         fileNames: stagedAudioFiles.map(f => f.name).join(', '),
         text: transcriptText,
-        summary: summaryText,
-        insights: insightsText
+        summary,
+        insights,
+        summaryError
       };
 
       setTranscriptions(prev => [newTranscription, ...prev]);
@@ -762,7 +807,7 @@ export default function App() {
                       </div>
                       <h4 className="text-lg font-medium text-slate-700 mb-1">Upload Voice Notes</h4>
                       <p className="text-sm text-slate-500 mb-6 max-w-md">
-                        Drag & drop multiple WhatsApp voice notes (.m4a, .mp3, .wav) here. We will transcribe them verbatim with 95%+ accuracy—no summarizing.
+                        Drag & drop multiple WhatsApp voice notes (.m4a, .mp3, .wav) here. We will transcribe them in English and summarise the key points.
                       </p>
                       <button 
                         onClick={() => transcriptionFileInputRef.current?.click()} 
@@ -1080,6 +1125,11 @@ function TranscriptionReportCard({ transcription, onDelete }) {
           <button onClick={onDelete} className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors opacity-0 group-hover:opacity-100"><Trash2 size={16} /></button>
         </div>
       </div>
+      {transcription.summaryError && (
+        <div className="px-6 py-3 text-red-600 text-sm flex items-center gap-2 bg-red-50 border-b border-red-100">
+          <AlertCircle size={16}/>Summary failed: {transcription.summaryError}
+        </div>
+      )}
       {transcription.summary && (
         <div className="px-6 pt-5 pb-4 bg-indigo-50 border-b border-indigo-100">
           <p className="text-xs font-semibold text-indigo-500 uppercase tracking-wide mb-2">TL;DR — Key Points</p>
