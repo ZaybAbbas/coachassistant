@@ -215,11 +215,8 @@ export default function App() {
   const transcriptionFileInputRef = useRef(null);
 
   // Photo Analysis State
-  const [uploadMode, setUploadMode] = useState('batch'); // 'batch' or 'manual'
-  const [stagedPhotos, setStagedPhotos] = useState([]);
   const [isAnalyzingPhotos, setIsAnalyzingPhotos] = useState(false);
   const [photoError, setPhotoError] = useState('');
-  const photoFileInputRef = useRef(null);
 
   // Manual Photo Mode State
   const [manualPhotos, setManualPhotos] = useState({
@@ -265,19 +262,6 @@ export default function App() {
     };
     reader.onerror = () => setChatError("Failed to read the file.");
     reader.readAsText(file);
-  };
-
-  const handlePhotoDrop = async (e) => {
-    e.preventDefault();
-    const files = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith('image/'));
-    if (!files.length) return;
-    try {
-      const base64Promises = files.map(file => fileToBase64(file));
-      const base64Results = await Promise.all(base64Promises);
-      setStagedPhotos(prev => [...prev, ...base64Results]);
-    } catch (err) {
-      setPhotoError("Failed to load dropped images.");
-    }
   };
 
   const handleTranscriptionDrop = async (e) => {
@@ -416,19 +400,6 @@ export default function App() {
     }
   };
 
-  const handleMultiImageSelect = async (e) => {
-    const files = Array.from(e.target.files);
-    if (!files.length) return;
-    try {
-      const base64Promises = files.map(file => fileToBase64(file));
-      const base64Results = await Promise.all(base64Promises);
-      setStagedPhotos(prev => [...prev, ...base64Results]);
-    } catch (err) {
-      setPhotoError("Failed to load some images.");
-    }
-    e.target.value = null; // reset input
-  };
-
   const handleMultiAudioSelect = async (e) => {
     const files = Array.from(e.target.files);
     if (!files.length) return;
@@ -501,103 +472,6 @@ export default function App() {
       setTranscriptionError("Transcription failed: " + (err.message || ''));
     } finally {
       setIsTranscribing(false);
-    }
-  };
-
-  const analyzePhotos = async () => {
-    if (stagedPhotos.length < 2) {
-      setPhotoError("Please upload at least 2 photos (e.g., a before and after).");
-      return;
-    }
-    setIsAnalyzingPhotos(true);
-    setPhotoError('');
-
-    try {
-      const extractBase64Data = (dataUrl) => {
-        const matches = dataUrl.match(/^data:(image\/[a-zA-Z0-9]+);base64,(.+)$/);
-        return { mimeType: matches[1], data: matches[2] };
-      };
-
-      const imageParts = stagedPhotos.map(photo => {
-        const { mimeType, data } = extractBase64Data(photo.dataUrl);
-        return { inlineData: { mimeType, data } };
-      });
-
-      const fileMappingText = stagedPhotos.map((photo, index) => `Index ${index}: "${photo.name}"`).join('\n');
-
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-      const payload = {
-        contents: [{
-          parts: [
-            { text: `Analyze these ${stagedPhotos.length} fitness progress photos. 
-            1. Group them chronologically into Before and After pairs. 
-            CRITICAL: You MUST use the dates/text in the filenames provided below to definitively determine which image is older (Before) and newer (After). Do not guess purely on visuals if the dates are clear.
-            
-            Filenames Mapping:
-            ${fileMappingText}
-            
-            2. Identify the view type for each pair (e.g., 'front', 'side', 'back').
-            You MUST return ONLY a valid JSON object with this exact structure:
-            {
-              "pairs": [
-                {
-                  "viewType": "front",
-                  "beforeImageIndex": 0, 
-                  "afterImageIndex": 1
-                }
-              ]
-            }
-            'beforeImageIndex' and 'afterImageIndex' are integers matching the order images were provided (0 to ${stagedPhotos.length - 1}).` },
-            ...imageParts
-          ]
-        }],
-        generationConfig: {
-          responseMimeType: "application/json"
-        }
-      };
-
-      const response = await fetchWithRetry(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      const responseText = response.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!responseText) throw new Error("No response from AI.");
-      
-      const data = JSON.parse(responseText);
-
-      if (!data.pairs || data.pairs.length === 0) {
-        throw new Error("Could not detect matching before/after pairs.");
-      }
-
-      const newPhotoAnalyses = [];
-      for (const pair of data.pairs) {
-        const beforeObj = stagedPhotos[pair.beforeImageIndex];
-        const afterObj = stagedPhotos[pair.afterImageIndex];
-        
-        if (!beforeObj || !afterObj) continue;
-
-        // Generate Composite Canvas Image for this pair (just side-by-side, no AI markup)
-        const compositeDataUrl = await generateCompositeImage(beforeObj.dataUrl, afterObj.dataUrl);
-
-        newPhotoAnalyses.push({
-          id: Date.now().toString() + Math.random().toString(36).substring(2, 9),
-          type: 'photo',
-          viewType: pair.viewType,
-          date: new Date().toISOString(),
-          compositeImage: compositeDataUrl
-        });
-      }
-
-      setPhotoAnalyses(prev => [...newPhotoAnalyses, ...prev]);
-      setStagedPhotos([]); // Reset form
-
-    } catch (err) {
-      console.error(err);
-      setPhotoError("Image analysis failed. Ensure images are clear. " + (err.message || ''));
-    } finally {
-      setIsAnalyzingPhotos(false);
     }
   };
 
@@ -864,94 +738,8 @@ export default function App() {
                   <h3 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
                     <Camera size={20} className="text-indigo-500" /> Visual Progress
                   </h3>
-                  <div className="flex bg-slate-100 p-1 rounded-lg w-full sm:w-auto">
-                    <button 
-                      onClick={() => setUploadMode('batch')} 
-                      className={`flex-1 sm:flex-none px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${uploadMode === 'batch' ? 'bg-white shadow-sm text-slate-800' : 'text-slate-500 hover:text-slate-700'}`}
-                    >
-                      Batch AI Upload
-                    </button>
-                    <button 
-                      onClick={() => setUploadMode('manual')} 
-                      className={`flex-1 sm:flex-none px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${uploadMode === 'manual' ? 'bg-white shadow-sm text-slate-800' : 'text-slate-500 hover:text-slate-700'}`}
-                    >
-                      Manual Pair
-                    </button>
-                  </div>
                 </div>
 
-                {uploadMode === 'batch' ? (
-                  <>
-                    <div 
-                      className="border-2 border-dashed border-slate-300 rounded-xl p-6 flex flex-col items-center justify-center min-h-[250px] bg-slate-50 relative group mb-6 transition-colors hover:bg-slate-100 hover:border-indigo-400"
-                      onDragOver={handleDragOver}
-                      onDrop={handlePhotoDrop}
-                    >
-                      {stagedPhotos.length > 0 ? (
-                        <div className="w-full">
-                          <div className="flex justify-between items-center mb-4">
-                            <span className="font-semibold text-slate-700">{stagedPhotos.length} photos staged for analysis</span>
-                            <button onClick={() => setStagedPhotos([])} className="text-sm font-medium text-red-500 hover:text-red-700 transition-colors">Clear All</button>
-                          </div>
-                          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-4">
-                            {stagedPhotos.map((photoObj, i) => (
-                              <div key={i} className="aspect-square rounded-lg overflow-hidden border border-slate-200 relative shadow-sm group/item">
-                                <div className="absolute top-1.5 left-1.5 bg-slate-900/70 text-white text-[10px] font-bold px-2 py-0.5 rounded shadow-sm backdrop-blur-sm z-10">{i}</div>
-                                <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-white text-[9px] truncate px-1.5 py-1 z-10 opacity-0 group-hover/item:opacity-100 transition-opacity" title={photoObj.name}>
-                                  {photoObj.name}
-                                </div>
-                                <img src={photoObj.dataUrl} alt={`Upload ${i}`} className="w-full h-full object-cover relative z-0" />
-                              </div>
-                            ))}
-                            <button 
-                              onClick={() => photoFileInputRef.current?.click()} 
-                              className="aspect-square rounded-lg border-2 border-dashed border-slate-300 flex flex-col items-center justify-center hover:bg-slate-200 hover:border-slate-400 transition-colors text-slate-500 bg-white"
-                            >
-                              <Plus size={24} className="mb-1" />
-                              <span className="text-[10px] font-medium uppercase tracking-wider">Add More</span>
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex flex-col items-center text-center">
-                          <div className="bg-indigo-50 p-4 rounded-full mb-4">
-                            <ImagePlus size={32} className="text-indigo-500" />
-                          </div>
-                          <h4 className="text-lg font-medium text-slate-700 mb-1">Upload Progress Photos</h4>
-                          <p className="text-sm text-slate-500 mb-6 max-w-md">
-                            Select multiple photos at once (e.g. 6 photos). The AI will automatically pair them up chronologically and organize them by front, side, and back views.
-                          </p>
-                          <button 
-                            onClick={() => photoFileInputRef.current?.click()} 
-                            className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-6 py-2.5 rounded-xl font-semibold hover:bg-indigo-100 transition-colors flex items-center gap-2 shadow-sm"
-                          >
-                            <Upload size={18} /> Browse Images
-                          </button>
-                        </div>
-                      )}
-                      <input 
-                        type="file" 
-                        accept="image/*" 
-                        multiple 
-                        ref={photoFileInputRef} 
-                        onChange={handleMultiImageSelect} 
-                        className="hidden" 
-                      />
-                    </div>
-
-                    {photoError && <div className="mb-4 text-red-600 text-sm flex items-center gap-2 bg-red-50 p-3 rounded-lg"><AlertCircle size={16}/>{photoError}</div>}
-                    
-                    <div className="flex justify-end border-t border-slate-100 pt-4">
-                      <button 
-                        onClick={analyzePhotos} 
-                        disabled={isAnalyzingPhotos || stagedPhotos.length < 2} 
-                        className="bg-indigo-600 text-white px-8 py-3 rounded-xl font-medium hover:bg-indigo-700 transition-all disabled:bg-slate-400 disabled:cursor-not-allowed flex items-center gap-2 shadow-md hover:shadow-lg"
-                      >
-                        {isAnalyzingPhotos ? <><Loader2 size={18} className="animate-spin" /> Analyzing Bulk Photos...</> : <><Camera size={18} /> Process & Pair All Photos</>}
-                      </button>
-                    </div>
-                  </>
-                ) : (
                   <>
                     <div className="flex justify-between items-center mb-4 border-b border-slate-100 pb-4">
                       <p className="text-sm text-slate-500">Drag & drop individual photos to pair them manually. Fill out any or all views.</p>
@@ -1023,7 +811,6 @@ export default function App() {
                       </button>
                     </div>
                   </>
-                )}
               </section>
 
               <section className="space-y-8">
