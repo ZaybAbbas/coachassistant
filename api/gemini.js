@@ -15,12 +15,17 @@ export default async function handler(req, res) {
   const { contents, systemInstruction, generationConfig } = req.body || {};
   if (!Array.isArray(contents)) return fail(res, 400, 'Nothing to send to the AI.');
 
+  // "low" thinking makes the report come back much sooner.
+  const ask = (config) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ contents, systemInstruction, generationConfig: config })
+  });
+
   try {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents, systemInstruction, generationConfig })
-    });
+    let r = await ask({ ...generationConfig, thinkingConfig: { thinkingLevel: 'low' } });
+    // If a model ever rejects that setting, ask again without it.
+    if (r.status === 400) r = await ask(generationConfig);
     return res.status(r.status).json(await r.json());
   } catch (e) {
     return fail(res, 502, 'Could not reach the AI. Please try again.');
