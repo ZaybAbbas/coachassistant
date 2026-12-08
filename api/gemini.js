@@ -1,6 +1,8 @@
 // Server-side AI call. The Gemini key is read from the GEMINI_API_KEY setting in
 // Vercel and never reaches the browser. Do not rename it to VITE_*.
-const MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+// Flash-Lite writes much faster. If Google refuses it, the bigger model is the backup.
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const BACKUP = 'gemini-flash-latest';
 const fail = (res, status, message) => res.status(status).json({ error: { message } });
 
 export default async function handler(req, res) {
@@ -15,17 +17,15 @@ export default async function handler(req, res) {
   const { contents, systemInstruction, generationConfig } = req.body || {};
   if (!Array.isArray(contents)) return fail(res, 400, 'Nothing to send to the AI.');
 
-  // "low" thinking makes the report come back much sooner.
-  const ask = (config) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+  const ask = (model, config) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({ contents, systemInstruction, generationConfig: config })
   });
 
   try {
-    let r = await ask({ ...generationConfig, thinkingConfig: { thinkingLevel: 'low' } });
-    // If a model ever rejects that setting, ask again without it.
-    if (r.status === 400) r = await ask(generationConfig);
+    let r = await ask(MODEL, generationConfig);
+    if (!r.ok) r = await ask(BACKUP, { ...generationConfig, thinkingConfig: { thinkingLevel: 'low' } });
     return res.status(r.status).json(await r.json());
   } catch (e) {
     return fail(res, 502, 'Could not reach the AI. Please try again.');
