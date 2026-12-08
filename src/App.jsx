@@ -8,21 +8,26 @@ import {
 } from 'lucide-react';
 
 // Secure API Key connection to Vercel
-const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
 const groqApiKey = import.meta.env.VITE_GROQ_API_KEY;
 
 // Exponential backoff fetch for Gemini API
 const fetchWithRetry = async (url, options, retries = 5) => {
+  // The password is asked once and remembered on this device.
+  const password = localStorage.getItem('aiPassword') || window.prompt('Enter your AI password') || '';
+  const signed = { ...options, headers: { ...options.headers, 'x-app-password': password } };
   for (let i = 0; i < retries; i++) {
     try {
-      const response = await fetch(url, options);
+      const response = await fetch(url, signed);
+      if (response.status === 401) { localStorage.removeItem('aiPassword'); throw Object.assign(new Error('Wrong password. Try again.'), { final: true }); }
+      if (response.status === 413) throw Object.assign(new Error('That file is too big. Use the Voice Transcription tab for long voice notes.'), { final: true });
+      if (response.ok) localStorage.setItem('aiPassword', password);
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.error?.message || `HTTP error! status: ${response.status}`);
       }
       return await response.json();
     } catch (error) {
-      if (i === retries - 1) throw error;
+      if (error.final || i === retries - 1) throw error;
       const delay = Math.pow(2, i) * 1000;
       await new Promise(resolve => setTimeout(resolve, delay));
     }
@@ -358,7 +363,7 @@ export default function App() {
     (Provide a highly dense, concise, and token-efficient summary of the entire provided conversation period. Extract the core themes, behavioral shifts, and overall progress. Analyze their tone—e.g., overwhelmed, motivated, defensive, stressed—without fluff. Deliver a comprehensive psychological and practical read of the client's state of mind in a tight, concentrated format that maximizes detail while minimizing word count for Claude.)`;
 
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      const url = '/api/gemini'; // our server holds the key
       
       const parts = [];
       if (audioData) {
