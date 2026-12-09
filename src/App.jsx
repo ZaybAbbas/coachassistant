@@ -7,8 +7,51 @@ import {
   Minus, Type, Activity, Mic, FileAudio
 } from 'lucide-react';
 
-// Secure API Key connection to Vercel
-const groqApiKey = import.meta.env.VITE_GROQ_API_KEY;
+// The AI password is asked once and remembered on this device.
+const getPassword = () => localStorage.getItem('aiPassword') || window.prompt('Enter your AI password') || '';
+const checkPassword = (res, password) => {
+  if (res.status === 401) { localStorage.removeItem('aiPassword'); throw new Error('Wrong password. Try again.'); }
+  if (res.ok) localStorage.setItem('aiPassword', password);
+};
+
+// Vercel takes at most about 4.5 MB per upload. A bigger voice note is turned into small,
+// speech-quality pieces (16 kHz mono) of under 2 minutes each before it is sent.
+const MAX_UPLOAD = 4 * 1024 * 1024;
+const toWav = (samples, rate) => {
+  const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+  const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  samples.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 0x7fff, true));
+  return new Blob([buf], { type: 'audio/wav' });
+};
+const audioPieces = async (file) => {
+  if (file.size <= MAX_UPLOAD) return [file];
+  const rate = 16000;
+  const decoded = await new AudioContext().decodeAudioData(await file.arrayBuffer());
+  const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
+  const src = offline.createBufferSource();
+  src.buffer = decoded; src.connect(offline.destination); src.start();
+  const samples = (await offline.startRendering()).getChannelData(0);
+  const step = rate * 110;
+  const pieces = [];
+  for (let i = 0; i < samples.length; i += step) pieces.push(toWav(samples.subarray(i, i + step), rate));
+  return pieces;
+};
+const transcribePiece = async (piece, name) => {
+  const password = getPassword();
+  const res = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': piece.type || 'audio/wav', 'x-file-name': encodeURIComponent(piece.name || name), 'x-app-password': password },
+    body: piece
+  });
+  checkPassword(res, password);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || `Transcription failed (error ${res.status})`);
+  return data.text;
+};
 
 // Exponential backoff fetch for Gemini API
 const fetchWithRetry = async (url, options, retries = 5) => {
@@ -101,9 +144,10 @@ const splitTranscript = (text, maxChars = 10000) => {
 };
 
 const summarisePart = async (part, attempt = 0) => {
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+  const password = getPassword();
+  const res = await fetch('/api/groq-chat', {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${groqApiKey}`, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-app-password': password },
     body: JSON.stringify({
       model: 'openai/gpt-oss-120b',
       reasoning_effort: 'low',
@@ -120,6 +164,7 @@ Only include what the client actually said. Use an empty list if there is nothin
       ]
     })
   });
+  checkPassword(res, password);
   if (res.status === 429 && attempt < 5) {
     const wait = Number(res.headers.get('retry-after')) || 30;
     await new Promise(resolve => setTimeout(resolve, wait * 1000));
@@ -429,23 +474,12 @@ export default function App() {
       // Step 1: Transcribe each file with Groq Whisper (free)
       const transcriptParts = await Promise.all(
         stagedAudioFiles.map(async (audio, index) => {
-          const formData = new FormData();
-          formData.append('file', audio.rawFile, audio.name);
-          formData.append('model', 'whisper-large-v3');
-          formData.append('language', 'en');
-          formData.append('temperature', '0');
-          formData.append('response_format', 'text');
-
-          const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${groqApiKey}` },
-            body: formData
-          });
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err?.error?.message || `Transcription failed for file ${index + 1}`);
-          }
-          const text = await res.text();
+          let pieces;
+          try { pieces = await audioPieces(audio.rawFile); }
+          catch { throw new Error(`File ${index + 1} is too big and this browser could not shrink it. Try a shorter voice note.`); }
+          const texts = [];
+          for (const piece of pieces) texts.push(await transcribePiece(piece, audio.name));
+          const text = texts.join(' ');
           return stagedAudioFiles.length > 1 ? `### Voice Note ${index + 1} (${audio.name})\n${text}` : text;
         })
       );
