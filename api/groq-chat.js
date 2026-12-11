@@ -6,9 +6,6 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
   const key = process.env.GROQ_API_KEY;
   if (!key) return fail(res, 503, 'Voice notes are not set up yet.');
-  const expected = process.env.APP_PASSWORD;
-  if (!expected) return fail(res, 503, 'AI password is not set up yet.');
-  if (req.headers['x-app-password'] !== expected) return fail(res, 401, 'Wrong password.');
 
   const body = req.body || {};
   if (!Array.isArray(body.messages)) return fail(res, 400, 'Nothing to send to the AI.');
@@ -17,7 +14,11 @@ export default async function handler(req, res) {
     const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      // Only the summary settings are allowed, so this can't be used for anything else.
+      body: JSON.stringify({
+        model: 'openai/gpt-oss-120b', reasoning_effort: 'low', max_completion_tokens: 3000,
+        temperature: 0.3, response_format: { type: 'json_object' }, messages: body.messages.slice(0, 2)
+      })
     });
     const wait = r.headers.get('retry-after');
     if (wait) res.setHeader('retry-after', wait);

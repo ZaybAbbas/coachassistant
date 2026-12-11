@@ -6,9 +6,6 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
   const key = process.env.GROQ_API_KEY;
   if (!key) return fail(res, 503, 'Voice notes are not set up yet.');
-  const expected = process.env.APP_PASSWORD;
-  if (!expected) return fail(res, 503, 'AI password is not set up yet.');
-  if (req.headers['x-app-password'] !== expected) return fail(res, 401, 'Wrong password.');
 
   const parts = [];
   for await (const chunk of req) parts.push(chunk);

@@ -7,13 +7,6 @@ import {
   Minus, Type, Activity, Mic, FileAudio
 } from 'lucide-react';
 
-// The AI password is asked once and remembered on this device.
-const getPassword = () => localStorage.getItem('aiPassword') || window.prompt('Enter your AI password') || '';
-const checkPassword = (res, password) => {
-  if (res.status === 401) { localStorage.removeItem('aiPassword'); throw new Error('Wrong password. Try again.'); }
-  if (res.ok) localStorage.setItem('aiPassword', password);
-};
-
 // Vercel takes at most about 4.5 MB per upload. A bigger voice note is turned into small,
 // speech-quality pieces (16 kHz mono) of under 2 minutes each before it is sent.
 const MAX_UPLOAD = 4 * 1024 * 1024;
@@ -41,13 +34,11 @@ const audioPieces = async (file) => {
   return pieces;
 };
 const transcribePiece = async (piece, name) => {
-  const password = getPassword();
   const res = await fetch('/api/transcribe', {
     method: 'POST',
-    headers: { 'Content-Type': piece.type || 'audio/wav', 'x-file-name': encodeURIComponent(piece.name || name), 'x-app-password': password },
+    headers: { 'Content-Type': piece.type || 'audio/wav', 'x-file-name': encodeURIComponent(piece.name || name) },
     body: piece
   });
-  checkPassword(res, password);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error?.message || `Transcription failed (error ${res.status})`);
   return data.text;
@@ -144,10 +135,9 @@ const splitTranscript = (text, maxChars = 10000) => {
 };
 
 const summarisePart = async (part, attempt = 0) => {
-  const password = getPassword();
   const res = await fetch('/api/groq-chat', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-app-password': password },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: 'openai/gpt-oss-120b',
       reasoning_effort: 'low',
@@ -164,7 +154,6 @@ Only include what the client actually said. Use an empty list if there is nothin
       ]
     })
   });
-  checkPassword(res, password);
   if (res.status === 429 && attempt < 5) {
     const wait = Number(res.headers.get('retry-after')) || 30;
     await new Promise(resolve => setTimeout(resolve, wait * 1000));
